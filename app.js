@@ -3,9 +3,11 @@ const mongoose = require('mongoose');
 const cookieParser = require('cookie-parser');
 const dotenv = require('dotenv');
 const path = require('path');
+const jwt = require('jsonwebtoken');
 const authRoutes = require('./routes/authRoutes');
 const taskRoutes = require('./routes/taskRoutes');
 const requireAuth = require('./middleware/requireAuth');
+const User = require('./models/User');
 const methodOverride = require('method-override');
 
 dotenv.config();
@@ -27,10 +29,9 @@ app.use((req, res, next) => {
 
 // View engine setup
 app.set('view engine', 'ejs');
-app.set('views', path.join(__dirname, '../studybuddy/client/views'));
+app.set('views', path.join(__dirname, 'client/views'));
 
-app.use('/styles', express.static(path.join(__dirname, '../studybuddy/client/styles')));
-app.use(express.static(path.join(__dirname, '../studybuddy/client/public')));
+app.use('/styles', express.static(path.join(__dirname, 'client/styles')));
 
 
 
@@ -44,8 +45,20 @@ app.use(methodOverride('_method'));
 // Routes
 app.use('/auth', authRoutes);
 app.use('/tasks', taskRoutes);
-app.get('/', (req, res) => {
-    res.status(200).send('StudyBuddy API is running.');
+app.get('/', async (req, res) => {
+    let user = null;
+    const token = req.cookies.token;
+
+    if (token) {
+        try {
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            user = await User.findById(decoded.id).select('-password -__v');
+        } catch (err) {
+            // Invalid/expired token on the public landing page — just show it logged out
+        }
+    }
+
+    res.render('home', { user });
 });
 app.get('/dashboard', requireAuth, (req, res) => res.redirect('/tasks'));
 

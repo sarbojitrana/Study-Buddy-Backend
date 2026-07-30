@@ -112,7 +112,7 @@ userSchema.statics.getUserStats = async function (userId) {
 
     const Task = mongoose.model('Task');
     const stats = await Task.aggregate([
-        { $match: { userId: mongoose.Types.ObjectId(userId) } },
+        { $match: { userId: new mongoose.Types.ObjectId(userId) } },
         {
             $group: {
                 _id: '$status',
