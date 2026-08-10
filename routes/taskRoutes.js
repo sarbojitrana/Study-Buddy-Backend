@@ -1,175 +1,76 @@
 const express = require('express');
-const mongoose = require('mongoose');
 const Task = require('../models/Task');
 const requireAuth = require('../middleware/requireAuth');
-const cleanupOldTasks = require('../middleware/cleanupOldTasks');
+const validate = require('../middleware/validate');
+const { writeLimiter } = require('../middleware/rateLimiter');
+const taskService = require('../services/taskService');
+const asyncHandler = require('../utils/asyncHandler');
+const AppError = require('../utils/AppError');
+const { wantsJson } = require('../utils/http');
+const {
+    taskIdRule,
+    dateParamRule,
+    createTaskRules,
+    updateTaskRules,
+    statusRules
+} = require('../validators/taskValidators');
 
 const router = express.Router();
-const isJsonRequest = (req) =>
-    req.headers.accept && req.headers.accept.includes('application/json');
 
-
-// Apply middleware to all routes
 router.use(requireAuth);
-router.use(cleanupOldTasks);
 
-// Helper to generate status for each date
-const getDayStatusMap = (tasks) => {
-    const statusMap = {};
+/**
+ * Every mutation drops this user's cached views. Invalidation is a single INCR
+ * against a version counter, so it costs one round trip regardless of how many
+ * cached keys the user has.
+ */
+const afterWrite = (userId) => taskService.invalidateUser(userId);
 
-    const priority = { missed: 3, pending: 2, completed: 1 };
-    const colorFor = (statuses) => {
-        if (statuses.includes('missed')) return 'red';
-        if (statuses.includes('pending')) return 'yellow';
-        return 'green';
-    };
-
-    for (const task of tasks) {
-        const key = new Date(task.scheduledFor).toISOString().split('T')[0];
-        if (!statusMap[key]) statusMap[key] = [];
-        statusMap[key].push(task.status);
-    }
-
-    const colorMap = {};
-    for (const date in statusMap) {
-        colorMap[date] = colorFor(statusMap[date]);
-    }
-
-    return colorMap;
-};
-
-
-// Auto-mark missed tasks helper
-const updateMissedTasks = async (tasks) => {
-    const now = new Date();
-    const updates = [];
-
-    for (const task of tasks) {
-        if (task.status === 'pending' && new Date(task.scheduledFor) < now) {
-            task.status = 'missed';
-            updates.push(task.save());
-        }
-    }
-
-    await Promise.all(updates);
-    return tasks;
-};
-
-// DASHBOARD VIEW - Main tasks page
-router.get('/', async (req, res) => {
-    try {
-        const tasks = await Task.find({ userId: req.user._id }).sort({ scheduledFor: 1 });
-        await updateMissedTasks(tasks);
-
-        // Check if request expects JSON (AJAX call) or HTML
-        if (isJsonRequest(req)) {
-            res.json({
-                success: true,
-                tasks,
-                user: req.user
-            });
-        } else {
-            res.render('dashboard', { user: req.user, tasks });
-        }
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-
-// MONTHLY CALENDAR VIEW
-
-router.get('/calendar', async (req, res) => {
-    try {
-        let userId = req.user._id;
-
-        // Fetch all tasks for the user
-        let tasks = await Task.find({ userId });
-
-        tasks = await updateMissedTasks(tasks) ;
-
-        // Convert to date-string -> status[] mapping
-        const taskMap = {};
-
-        tasks.forEach(task => {
-            const dateKey = new Date(task.scheduledFor).toISOString().split('T')[0]; // YYYY-MM-DD
-
-            if (!taskMap[dateKey]) taskMap[dateKey] = [];
-
-            taskMap[dateKey].push({ status: task.status });
-        });
-
-        res.render('calendar', { taskMap });
-
-    } catch (err) {
-        console.error("Calendar load error:", err);
-        res.status(500).send("Server Error");
-    }
-});
-
-
-function determineStatus(scheduledFor, currentStatus) {
-    const now = new Date();
-    const scheduled = new Date(scheduledFor);
-
-    if (currentStatus === 'completed') return 'completed';
-    if (scheduled < now) return 'missed';
-    return 'pending';
+/**
+ * Redirect back to a form-friendly location, or answer JSON for fetch callers.
+ */
+function respond(req, res, { json, redirectTo }) {
+    if (wantsJson(req)) return res.json({ success: true, ...json });
+    return res.redirect(redirectTo);
 }
 
-router.put('/:id', requireAuth, async (req, res) => {
-    try {
-        const { title, description, status, scheduledFor } = req.body;
+// DASHBOARD VIEW — main tasks page
+router.get('/', asyncHandler(async (req, res) => {
+    const tasks = await taskService.listTasks(req.user._id);
 
-        const task = await Task.findById(req.params.id);
-
-        if (!task) return res.status(404).send('Task not found');
-
-        task.title = title;
-        task.description = description;
-        task.status = determineStatus(task.scheduledFor, status); // Use helper logic
-
-        await task.save();
-
-        const taskDate = new Date(task.scheduledFor).toISOString().split('T')[0];
-        res.redirect(`/tasks/day/${taskDate}`);
-    } catch (err) {
-        console.error(err);
-        res.status(500).send('Server error');
+    if (wantsJson(req)) {
+        return res.json({ success: true, tasks, user: req.user });
     }
-});
+    return res.render('dashboard', {
+        user: req.user,
+        tasks,
+        error: typeof req.query.error === 'string' ? req.query.error : null
+    });
+}));
 
+// MONTHLY CALENDAR VIEW
+router.get('/calendar', asyncHandler(async (req, res) => {
+    const taskMap = await taskService.calendarMap(req.user._id);
+
+    if (wantsJson(req)) return res.json({ success: true, taskMap });
+    return res.render('calendar', { taskMap });
+}));
 
 // DAILY TASK VIEW
-router.get('/day/:date', async (req, res) => {
-    try {
-        const userId = req.user._id;
-        const { date } = req.params; // Expected format: YYYY-MM-DD
+router.get('/day/:date', validate(dateParamRule), asyncHandler(async (req, res) => {
+    const { date } = req.params;
+    const tasks = await taskService.tasksForDay(req.user._id, date);
 
-        const startOfDay = new Date(`${date}T00:00:00.000Z`);
-        const endOfDay = new Date(`${date}T23:59:59.999Z`);
-
-        const tasks = await Task.find({
-            userId,
-            scheduledFor: {
-                $gte: startOfDay,
-                $lte: endOfDay
-            }
-        });
-
-        res.render('day', { date, tasks }); // ✅ Also make sure the path is 'tasks/day' if that's where the EJS is.
-
-    } catch (err) {
-        console.error("Day view error:", err);
-        res.status(500).send("Server Error");
-    }
-});
-
-
+    if (wantsJson(req)) return res.json({ success: true, date, tasks });
+    return res.render('day', { date, tasks });
+}));
 
 // CREATE TASK
-router.post('/create', async (req, res) => {
-    try {
+router.post(
+    '/create',
+    writeLimiter,
+    validate(createTaskRules, { redirectTo: '/tasks' }),
+    asyncHandler(async (req, res) => {
         const { title, description, scheduledFor } = req.body;
 
         const task = await Task.create({
@@ -180,136 +81,102 @@ router.post('/create', async (req, res) => {
             status: 'pending'
         });
 
-        // Return JSON response for AJAX calls
-        if (isJsonRequest(req)) {
-            res.json({
-                success: true,
-                task,
-                message: 'Task created successfully'
-            });
-        } else {
-            res.redirect('/tasks');
-        }
-    } catch (error) {
-        if (isJsonRequest(req)) {
-            res.status(400).json({ success: false, error: error.message });
-        } else {
-            res.redirect('/tasks?error=' + encodeURIComponent(error.message));
-        }
-    }
-});
+        await afterWrite(req.user._id);
+
+        return respond(req, res, {
+            json: { task, message: 'Task created successfully' },
+            redirectTo: '/tasks'
+        });
+    })
+);
+
+/**
+ * "completed" is whatever the user says it is. Anything else is derived from
+ * the clock, so a client cannot mark a future task as missed or resurrect a
+ * past one as pending.
+ */
+function determineStatus(scheduledFor, requestedStatus) {
+    if (requestedStatus === 'completed') return 'completed';
+    return new Date(scheduledFor) < new Date() ? 'missed' : 'pending';
+}
+
+// UPDATE TASK
+router.put(
+    '/:id',
+    writeLimiter,
+    validate(updateTaskRules, { redirectTo: '/tasks' }),
+    asyncHandler(async (req, res) => {
+        const { title, description, status, scheduledFor } = req.body;
+
+        // Scoped by userId, not just _id: without it any signed-in user could
+        // edit any other user's task by guessing an id.
+        const task = await Task.findOne({ _id: req.params.id, userId: req.user._id });
+        if (!task) throw AppError.notFound('Task not found');
+
+        task.title = title;
+        task.description = description;
+        if (scheduledFor) task.scheduledFor = new Date(scheduledFor);
+        task.status = determineStatus(task.scheduledFor, status);
+
+        await task.save();
+        await afterWrite(req.user._id);
+
+        const taskDate = task.scheduledFor.toISOString().split('T')[0];
+        return respond(req, res, {
+            json: { task, message: 'Task updated successfully' },
+            redirectTo: `/tasks/day/${taskDate}`
+        });
+    })
+);
 
 // UPDATE TASK STATUS
-router.post('/:id/status', async (req, res) => {
-    try {
-        const { status } = req.body;
+router.post(
+    '/:id/status',
+    writeLimiter,
+    validate(statusRules, { redirectTo: '/tasks' }),
+    asyncHandler(async (req, res) => {
+        const task = await Task.findOne({ _id: req.params.id, userId: req.user._id });
+        if (!task) throw AppError.notFound('Task not found');
 
-        const task = await Task.findOneAndUpdate(
-            { _id: req.params.id, userId: req.user._id },
-            { status },
-            { new: true }
-        );
+        // Goes through save() so the model's completedAt hook runs.
+        task.status = req.body.status;
+        await task.save();
+        await afterWrite(req.user._id);
 
-        if (!task) {
-            return res.status(404).json({ success: false, error: 'Task not found' });
-        }
-
-        // Return JSON response for AJAX calls
-        if (isJsonRequest(req)) {
-            res.json({
-                success: true,
-                task,
-                message: 'Task status updated successfully'
-            });
-        } else {
-            res.redirect('/tasks');
-        }
-    } catch (error) {
-        if (isJsonRequest(req)) {
-            res.status(400).json({ success: false, error: error.message });
-        } else {
-            res.redirect('/tasks?error=' + encodeURIComponent(error.message));
-        }
-    }
-});
-
-
-// router.put('/tasks/:id', async (req, res) => {
-//   try {
-//     const { id } = req.params;
-
-//     // Update the task
-//     await Task.findByIdAndUpdate(id, req.body, {
-//       new: true,
-//       runValidators: true,
-//     });
-
-//     // Optional logging
-//     console.log("Redirecting to:", req.body.redirectTo);
-
-//     // Redirect back
-//     res.redirect(req.body.redirectTo || '/tasks');
-//   } catch (err) {
-//     console.error(err);
-//     res.status(500).json({ success: false, error: err.message });
-//   }
-// });
-
-
+        return respond(req, res, {
+            json: { task, message: 'Task status updated successfully' },
+            redirectTo: '/tasks'
+        });
+    })
+);
 
 // DELETE TASK
-router.delete('/:id', async (req, res) => {
-    try {
+router.delete(
+    '/:id',
+    writeLimiter,
+    validate(taskIdRule),
+    asyncHandler(async (req, res) => {
         const task = await Task.findOneAndDelete({
             _id: req.params.id,
             userId: req.user._id
         });
 
-        if (!task) {
-            return res.status(404).json({ success: false, error: 'Task not found' });
-        }
+        if (!task) throw AppError.notFound('Task not found');
+        await afterWrite(req.user._id);
 
-        // Return JSON response for AJAX calls
-        if (isJsonRequest(req)) {
-            res.json({
-                success: true,
-                message: 'Task deleted successfully'
-            });
-        } else {
-            res.redirect('/tasks');
-        }
-    } catch (error) {
-        if (isJsonRequest(req)) {
-            res.status(400).json({ success: false, error: error.message });
-        } else {
-            res.redirect('/tasks?error=' + encodeURIComponent(error.message));
-        }
-    }
-});
+        return respond(req, res, {
+            json: { message: 'Task deleted successfully' },
+            redirectTo: '/tasks'
+        });
+    })
+);
 
 // GET SINGLE TASK (for editing)
+router.get('/:id', validate(taskIdRule), asyncHandler(async (req, res) => {
+    const task = await taskService.getTask(req.user._id, req.params.id);
+    if (!task) throw AppError.notFound('Task not found');
 
-router.get('/:id', async (req, res) => {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-        return res.status(400).json({ success: false, error: 'Invalid Task ID' });
-    }
+    return res.json({ success: true, task });
+}));
 
-    try {
-        const task = await Task.findOne({
-            _id: req.params.id,
-            userId: req.user._id
-        });
-
-        if (!task) {
-            return res.status(404).json({ success: false, error: 'Task not found' });
-        }
-
-        res.json({
-            success: true,
-            task
-        });
-    } catch (error) {
-        res.status(400).json({ success: false, error: error.message });
-    }
-});
 module.exports = router;

@@ -1,91 +1,110 @@
 const express = require('express');
-const mongoose = require('mongoose');
 const cookieParser = require('cookie-parser');
-const dotenv = require('dotenv');
-const path = require('path');
-const jwt = require('jsonwebtoken');
-const authRoutes = require('./routes/authRoutes');
-const taskRoutes = require('./routes/taskRoutes');
-const requireAuth = require('./middleware/requireAuth');
-const User = require('./models/User');
+const cors = require('cors');
+const helmet = require('helmet');
+const compression = require('compression');
+const morgan = require('morgan');
+const mongoSanitize = require('express-mongo-sanitize');
 const methodOverride = require('method-override');
 
-dotenv.config();
+const config = require('./config');
+const requestContext = require('./middleware/requestContext');
+const { globalLimiter } = require('./middleware/rateLimiter');
+const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
+const requireAuth = require('./middleware/requireAuth');
+const { attachUser } = requireAuth;
+
+const authRoutes = require('./routes/authRoutes');
+const taskRoutes = require('./routes/taskRoutes');
+const healthRoutes = require('./routes/healthRoutes');
 
 const app = express();
 
-const cors = require('cors');
-app.use(cors({
-    origin: 'https://study-buddy-one.vercel.app',
-    credentials: true
+// ─── Platform ────────────────────────────────────────────────────────────────
+// Behind a PaaS load balancer req.ip is the proxy's address unless we say how
+// many hops to trust. Rate limiting is only as good as this setting.
+app.set('trust proxy', config.trustProxy);
+app.disable('x-powered-by');
+
+// ─── Observability ───────────────────────────────────────────────────────────
+app.use(requestContext);
+
+morgan.token('id', (req) => req.id);
+app.use(morgan(
+    config.isProduction
+        ? ':id :remote-addr :method :url :status :res[content-length] - :response-time ms'
+        : ':id :method :url :status - :response-time ms',
+    {
+        skip: (req) => req.path.startsWith('/styles') || req.path === '/health'
+    }
+));
+
+// ─── Security ────────────────────────────────────────────────────────────────
+app.use(helmet({
+    // The EJS views carry inline <style> and <script> blocks, so a strict CSP
+    // would blank the UI. Everything else helmet sets still applies.
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false
 }));
 
+app.use(cors({
+    origin(origin, callback) {
+        // No Origin header: same-origin navigation, curl, or a server-to-server
+        // call. Those aren't subject to CORS anyway.
+        if (!origin) return callback(null, true);
+        if (config.corsOrigins.includes(origin)) return callback(null, true);
+        return callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+}));
 
-// Debug logs
-app.use((req, res, next) => {
-    console.log(`[DEBUG] ${req.method} ${req.originalUrl}`);
-    next();
-});
-
-// View engine setup
-app.set('view engine', 'ejs');
-app.set('views', path.join(__dirname, 'client/views'));
-
-app.use('/styles', express.static(path.join(__dirname, 'client/styles')));
-
-
-
-
-// Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// ─── Parsing ─────────────────────────────────────────────────────────────────
+// Explicit limits: the default 100kb is fine here, and being explicit keeps an
+// oversized body a 413 rather than an out-of-memory event.
+app.use(express.json({ limit: '100kb' }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(cookieParser());
 app.use(methodOverride('_method'));
 
-// Routes
+// Strips $-prefixed and dotted keys so a body like {"email": {"$ne": null}}
+// can't turn a findOne into an operator query.
+app.use(mongoSanitize({ replaceWith: '_' }));
+
+// ─── Performance ─────────────────────────────────────────────────────────────
+app.use(compression());
+
+// ─── Views and static assets ─────────────────────────────────────────────────
+app.set('view engine', 'ejs');
+app.set('views', config.viewsDir);
+app.use('/styles', express.static(config.stylesDir, {
+    maxAge: config.isProduction ? '7d' : 0,
+    etag: true
+}));
+
+// ─── Rate limiting ───────────────────────────────────────────────────────────
+// Registered after static assets so CSS never eats a request from the budget.
+app.use(globalLimiter);
+
+// ─── Routes ──────────────────────────────────────────────────────────────────
+app.use('/health', healthRoutes);
 app.use('/auth', authRoutes);
 app.use('/tasks', taskRoutes);
-app.get('/', async (req, res) => {
-    let user = null;
-    const token = req.cookies.token;
 
-    if (token) {
-        try {
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            user = await User.findById(decoded.id).select('-password -__v');
-        } catch (err) {
-            // Invalid/expired token on the public landing page — just show it logged out
-        }
-    }
-
-    res.render('home', { user });
+app.get('/', attachUser, (req, res) => {
+    res.render('home', { user: req.user });
 });
+
 app.get('/dashboard', requireAuth, (req, res) => res.redirect('/tasks'));
 
-// Error handler
-app.use((err, req, res, next) => {
-    console.error('Error:', err);
-    res.status(500).render('error', {
-        message: 'Something went wrong!',
-        error: process.env.NODE_ENV === 'development' ? err : {}
-    });
-});
+// ─── Error handling ──────────────────────────────────────────────────────────
+// Order matters: unmatched routes first, then the four-argument error handler.
+app.use(notFoundHandler);
+app.use(errorHandler);
 
-// 404 handler
-app.use((req, res) => {
-    res.status(404).render('404', { url: req.originalUrl });
-});
+module.exports = app;
 
-// ✅ Always start server
-const PORT = process.env.PORT || 5000;
-mongoose.connect(process.env.MONGO_URI)
-    .then(() => {
-        console.log('MongoDB connected successfully');
-        app.listen(PORT, () => {
-            console.log(`Server running on http://localhost:${PORT}`);
-        });
-    })
-    .catch(err => {
-        console.error('MongoDB connection error:', err);
-        process.exit(1);
-    });
+// Allow both `node app.js` and `node server.js` to boot the service.
+if (require.main === module) {
+    require('./server');
+}
