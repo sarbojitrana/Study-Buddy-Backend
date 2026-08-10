@@ -58,7 +58,8 @@ const userSchema = new mongoose.Schema({
 });
 
 // 🔎 Indexes
-userSchema.index({ email: 1 });
+// `email` already gets a unique index from its field definition — declaring it
+// again here makes Mongoose 7 log a duplicate-index warning at boot.
 userSchema.index({ username: 1 });
 
 // 🪪 Virtual: Display name

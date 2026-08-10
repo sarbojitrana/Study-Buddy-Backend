@@ -63,10 +63,10 @@ taskSchema.methods.updateStatus = async function () {
     }
 };
 
-// 🧹 Static: clean tasks older than 30 days
-taskSchema.statics.cleanupOldTasks = function () {
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    return this.deleteMany({ scheduledFor: { $lt: thirtyDaysAgo } });
+// 🧹 Static: clean tasks older than the retention window
+taskSchema.statics.cleanupOldTasks = function (retentionDays = 30) {
+    const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+    return this.deleteMany({ scheduledFor: { $lt: cutoff } });
 };
 
 // 📅 Static: get tasks in a date range

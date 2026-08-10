@@ -421,6 +421,12 @@
             </nav>
         </header>
 
+        <% if (typeof error !== 'undefined' && error) { %>
+            <div role="alert" style="background: rgba(229, 62, 62, 0.12); border: 1px solid #e53e3e; color: #e53e3e; padding: 12px 16px; border-radius: 10px; margin-bottom: 16px; text-align: center;">
+                <%= error %>
+            </div>
+        <% } %>
+
         <main>
             <section class="card profile">
                 <h2>👤 Your Profile</h2>
